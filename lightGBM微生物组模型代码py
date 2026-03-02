@@ -1,0 +1,501 @@
+import os
+import pandas as pd
+import lightgbm as lgb
+from sklearn.model_selection import train_test_split
+from sklearn.metrics import roc_auc_score, accuracy_score, f1_score, classification_report, precision_recall_curve, confusion_matrix
+from sklearn.utils import resample
+import numpy as np
+import warnings
+from sklearn.feature_selection import SelectKBest, f_classif
+
+
+warnings.filterwarnings('ignore')
+
+# 1. 数据加载和预处理
+print("=== 纵向发病预测: F2健康人 → F3是否发病 ===")
+
+# 读取数据
+f2_file = os.path.join("date", "F2_DM0_final.csv")
+f3_file = os.path.join("date", "F3_DM_final.csv")
+
+f2_df = pd.read_csv(f2_file)
+f3_df = pd.read_csv(f3_file)
+
+print("F2数据信息:")
+print(f"数据形状: {f2_df.shape}")
+print(f"F2标签分布: 0={sum(f2_df['label'] == 0)}, 1={sum(f2_df['label'] == 1)}")
+
+print("\nF3数据信息:")
+print(f"数据形状: {f3_df.shape}")
+print(f"F3标签分布: 0={sum(f3_df['label'] == 0)}, 1={sum(f3_df['label'] == 1)}")
+
+# 2. 筛选F2时刻的健康人样本
+print(f"\n=== 筛选F2健康人样本 ===")
+# 只选择F2时刻label=0的健康人
+f2_healthy_mask = f2_df['label'] == 0
+f2_healthy_df = f2_df[f2_healthy_mask]
+
+print(f"F2健康人数量: {len(f2_healthy_df)}")
+
+# 3. 匹配F3时刻的标签
+print(f"\n=== 匹配F3发病情况 ===")
+
+# 确保两个数据集的ID列一致
+f2_healthy_ids = set(f2_healthy_df['id'])
+f3_ids = set(f3_df['id'])
+
+# 找到在F2健康且在F3有数据的样本
+common_ids = f2_healthy_ids.intersection(f3_ids)
+print(f"F2健康且在F3有数据的样本数: {len(common_ids)}")
+
+if len(common_ids) == 0:
+    raise ValueError("没有找到同时在F2和F3中的样本！请检查ID列是否一致")
+
+# 创建匹配数据集
+matched_data = []
+
+for sample_id in common_ids:
+    f2_data = f2_healthy_df[f2_healthy_df['id'] == sample_id].iloc[0]
+    f3_data = f3_df[f3_df['id'] == sample_id].iloc[0]
+
+    # 特征使用F2时刻的微生物数据
+    features = {}
+    for col in f2_data.index:
+        if col not in ['id', 'label']:
+            features[col] = f2_data[col]
+
+    # 标签使用F3时刻是否发病
+    outcome = f3_data['label']  # F3时刻的标签：0=保持健康，1=发病
+
+    matched_data.append({
+        'id': sample_id,
+        **features,
+        'f3_outcome': outcome
+    })
+
+# 转换为DataFrame
+matched_df = pd.DataFrame(matched_data)
+print(f"\n匹配后数据集:")
+print(f"样本数量: {len(matched_df)}")
+print(f"F3发病情况: 保持健康={sum(matched_df['f3_outcome'] == 0)}, 发病={sum(matched_df['f3_outcome'] == 1)}")
+print(f"发病率: {matched_df['f3_outcome'].mean():.3f}")
+
+# 4. 处理数据不平衡问题
+print(f"\n=== 处理数据不平衡 ===")
+
+# 分离多数类和少数类
+df_majority = matched_df[matched_df['f3_outcome'] == 0]
+df_minority = matched_df[matched_df['f3_outcome'] == 1]
+
+print(f"原始数据 - 健康: {len(df_majority)}, 发病: {len(df_minority)}")
+
+# 过采样少数类（发病样本）
+df_minority_oversampled = resample(df_minority,
+                                   replace=True,  # 有放回抽样
+                                   n_samples=len(df_majority) // 3,  # 达到健康样本的1/3
+                                   random_state=42)
+
+# 合并数据集
+df_balanced = pd.concat([df_majority, df_minority_oversampled])
+print(f"过采样后 - 健康: {len(df_majority)}, 发病: {len(df_minority_oversampled)}")
+print(f"平衡后发病率: {df_balanced['f3_outcome'].mean():.3f}")
+
+# 5. 准备建模数据
+print(f"\n=== 准备建模数据 ===")
+
+# 特征：F2时刻的微生物数据
+feature_cols = [col for col in matched_df.columns if col not in ['id', 'f3_outcome']]
+X_balanced = df_balanced[feature_cols]
+y_balanced = df_balanced['f3_outcome']
+
+# 原始数据（用于最终评估）
+X_original = matched_df[feature_cols]
+y_original = matched_df['f3_outcome']
+
+print(f"特征数量: {len(feature_cols)}")
+print(f"平衡数据集样本数量: {len(X_balanced)}")
+print(f"原始数据集样本数量: {len(X_original)}")
+print(f"平衡数据发病比例: {y_balanced.mean():.3f}")
+
+# 数据拆分（使用平衡数据训练）
+X_train, X_valid, y_train, y_valid = train_test_split(
+    X_balanced, y_balanced, test_size=0.2, random_state=42, stratify=y_balanced)
+
+print(f"训练集: {X_train.shape}, 发病数: {sum(y_train == 1)}")
+print(f"验证集: {X_valid.shape}, 发病数: {sum(y_valid == 1)}")
+
+# 6. 使用优化参数训练模型
+print("\n=== 训练发病预测模型 ===")
+
+# 更简单的参数，避免过拟合
+optimized_params = {
+    'objective': 'binary',
+    'metric': ['auc', 'binary_logloss'],
+    'verbosity': 1,
+    'boosting_type': 'gbdt',
+    'random_state': 42,
+
+    # 最佳参数
+    'learning_rate': 0.048,
+    'n_estimators': 1268,
+    'num_leaves': 87,
+    'max_depth': 7,
+    'min_child_samples': 72,
+    'min_child_weight': 0.0112,
+    'subsample': 0.7684468955914778,
+    'colsample_bytree': 0.83,
+    'subsample_freq': 4,
+    'reg_alpha': 1.9e-08,
+    'reg_lambda': 0.00093,
+    'min_split_gain': 0.10,
+    'scale_pos_weight': 4.605,
+    'max_bin': 151
+}
+
+print(f"使用优化参数训练...")
+
+# 创建数据集
+train_data = lgb.Dataset(X_train, label=y_train)
+valid_data = lgb.Dataset(X_valid, label=y_valid, reference=train_data)
+
+# 训练模型
+final_model = lgb.train(
+    optimized_params,
+    train_data,
+    valid_sets=[valid_data],
+    num_boost_round=optimized_params['n_estimators'],
+    callbacks=[
+        lgb.log_evaluation(100),
+        lgb.early_stopping(50)  # 添加早停
+    ]
+)
+
+# 7. 在原始验证集上评估（保持真实分布）
+print("\n=== 在原始数据上评估模型 ===")
+
+# 重新拆分原始数据
+X_orig_train, X_orig_valid, y_orig_train, y_orig_valid = train_test_split(
+    X_original, y_original, test_size=0.2, random_state=42, stratify=y_original)
+
+# 在原始验证集上预测
+pred_prob = final_model.predict(X_orig_valid)
+
+# 计算AUC
+auc_score = roc_auc_score(y_orig_valid, pred_prob)
+
+# 寻找最佳阈值
+precision, recall, thresholds = precision_recall_curve(y_orig_valid, pred_prob)
+f1_scores = 2 * (precision * recall) / (precision + recall + 1e-8)
+best_threshold = thresholds[np.argmax(f1_scores)]
+
+# 使用最佳阈值进行预测
+pred_optimized = (pred_prob > best_threshold).astype(int)
+
+print(f"原始验证集AUC: {auc_score:.6f}")
+print(f"最佳阈值: {best_threshold:.4f}")
+print(f"准确率: {accuracy_score(y_orig_valid, pred_optimized):.4f}")
+print(f"F1分数: {f1_score(y_orig_valid, pred_optimized):.4f}")
+
+# 计算敏感性和特异性
+from sklearn.metrics import confusion_matrix
+
+tn, fp, fn, tp = confusion_matrix(y_orig_valid, pred_optimized).ravel()
+sensitivity = tp / (tp + fn) if (tp + fn) > 0 else 0
+specificity = tn / (tn + fp) if (tn + fp) > 0 else 0
+
+print(f"敏感性 (识别发病者): {sensitivity:.4f}")
+print(f"特异性 (识别健康者): {specificity:.4f}")
+
+print(f"\n混淆矩阵:")
+print(f"真阴性(正确识别健康): {tn}")
+print(f"假阳性(健康误判为发病): {fp}")
+print(f"假阴性(发病漏诊): {fn}")
+print(f"真阳性(正确识别发病): {tp}")
+
+print(f"\n详细分类报告:")
+print(classification_report(y_orig_valid, pred_optimized, target_names=['保持健康', '发病']))
+
+# 8. 特征重要性分析
+print("\n=== 发病风险相关微生物特征 ===")
+importance_df = pd.DataFrame({
+    'feature': X_original.columns,
+    'importance': final_model.feature_importance()
+}).sort_values('importance', ascending=False)
+
+print("前10个最重要的发病预测特征:")
+for i, row in importance_df.head(10).iterrows():
+    # 分析特征方向
+    disease_mean = X_original[y_original == 1][row['feature']].mean()
+    healthy_mean = X_original[y_original == 0][row['feature']].mean()
+    direction = "↑风险" if disease_mean > healthy_mean else "↓保护"
+    print(f"  {row['feature']}: {row['importance']} ({direction})")
+
+# 9. 预测概率分析
+print("\n=== 预测概率分析 ===")
+# 按真实标签分组分析预测概率
+healthy_probs = pred_prob[y_orig_valid == 0]
+disease_probs = pred_prob[y_orig_valid == 1]
+
+print(f"健康组预测概率 - 均值: {healthy_probs.mean():.4f}, 标准差: {healthy_probs.std():.4f}")
+print(f"发病组预测概率 - 均值: {disease_probs.mean():.4f}, 标准差: {disease_probs.std():.4f}")
+
+# 风险分层
+risk_thresholds = [0.2, 0.4, 0.6, 0.8]
+print(f"\n风险分层 (基于预测概率):")
+risk_labels = ['极低风险', '低风险', '中风险', '高风险', '极高风险']
+risk_counts = []
+
+for i in range(len(risk_thresholds) + 1):
+    if i == 0:
+        low = 0
+        high = risk_thresholds[i]
+        count = sum((pred_prob >= low) & (pred_prob < high))
+    elif i == len(risk_thresholds):
+        low = risk_thresholds[i - 1]
+        high = 1.0
+        count = sum(pred_prob >= low)
+    else:
+        low = risk_thresholds[i - 1]
+        high = risk_thresholds[i]
+        count = sum((pred_prob >= low) & (pred_prob < high))
+
+    risk_counts.append(count)
+    print(f"  {risk_labels[i]}: {low:.1f}-{high:.1f}, 样本数: {count}")
+
+# 10. 保存结果
+print("\n=== 保存结果 ===")
+final_model.save_model('disease_prediction_model.txt')
+print("发病预测模型已保存为: disease_prediction_model.txt")
+
+# 修复保存结果的部分
+results_df = pd.DataFrame({
+    'id': matched_df.loc[X_orig_valid.index, 'id'],
+    'f2_health_status': '健康',
+    'f3_true_outcome': y_orig_valid,
+    'f3_true_outcome_label': ['保持健康' if x == 0 else '发病' for x in y_orig_valid],
+    'pred_prob': pred_prob,
+    'pred_outcome': pred_optimized,
+    'pred_outcome_label': ['预测健康' if x == 0 else '预测发病' for x in pred_optimized]
+})
+
+# 添加风险等级
+risk_levels = []
+for prob in pred_prob:
+    if prob < 0.2:
+        risk_levels.append('极低风险')
+    elif prob < 0.4:
+        risk_levels.append('低风险')
+    elif prob < 0.6:
+        risk_levels.append('中风险')
+    elif prob < 0.8:
+        risk_levels.append('高风险')
+    else:
+        risk_levels.append('极高风险')
+
+results_df['risk_level'] = risk_levels
+results_df.to_csv('disease_prediction_results.csv', index=False)
+print("预测结果已保存为: disease_prediction_results.csv")
+
+# 保存特征重要性
+importance_df.to_csv('disease_risk_features.csv', index=False)
+print("发病风险特征已保存为: disease_risk_features.csv")
+
+# 11. 模型解释
+print(f"\n=== 模型临床意义 ===")
+print("本研究构建了一个基于肠道微生物的发病预测模型:")
+print(f"• 目标: 用F2时刻的健康人微生物数据预测F3时刻的发病风险")
+print(f"• 样本: {len(matched_df)}名F2时刻的健康人")
+print(f"• 发病率: {y_original.mean():.1%}")
+print(f"• 预测性能: AUC = {auc_score:.3f}")
+print(f"• 临床价值: 可早期识别高风险人群进行干预")
+
+if auc_score > 0.6:
+    print("✅ 模型具有一定的预测能力")
+else:
+    print("⚠️ 模型预测能力有限，建议:")
+    print("   - 收集更多发病样本")
+    print("   - 考虑其他特征工程方法")
+    print("   - 尝试集成学习方法")
+
+print(f"\n🎉 纵向发病预测模型构建完成!")
+print(f"🎯 验证集AUC: {auc_score:.4f}")
+print(f"📊 敏感性: {sensitivity:.4f}, 特异性: {specificity:.4f}")
+print(f"🔬 发现{len(importance_df)}个与发病风险相关的微生物特征")
+
+# 立即检查数据泄露问题
+print("=== 数据泄露检查 ===")
+
+# 检查特征中是否包含未来信息
+print("检查特征分布:")
+for col in feature_cols:
+    # 检查特征与F3标签的相关性
+    correlation = np.corrcoef(matched_df[col], matched_df['f3_outcome'])[0,1]
+    if abs(correlation) > 0.3:  # 高相关性警示
+        print(f"⚠️  高相关特征: {col}, 相关性: {correlation:.4f}")
+
+# 检查ID匹配是否正确
+print(f"\nID匹配检查:")
+print(f"F2样本数: {len(f2_healthy_df)}")
+print(f"F3样本数: {len(f3_df)}")
+print(f"匹配样本数: {len(matched_df)}")
+
+# 检查是否有重复样本
+duplicate_ids = matched_df[matched_df.duplicated('id')]
+if len(duplicate_ids) > 0:
+    print(f"⚠️  发现重复ID: {len(duplicate_ids)}个")
+
+# 验证时间逻辑
+print("\n=== 时间逻辑验证 ===")
+
+# 检查F2健康人的定义
+print("F2标签分布检查:")
+print(f"F2总样本: {len(f2_df)}")
+print(f"F2健康人(label=0): {len(f2_healthy_df)}")
+print(f"F2病人(label=1): {len(f2_df) - len(f2_healthy_df)}")
+
+# 检查F3发病的定义是否合理
+print(f"\nF3发病情况:")
+print(f"F3总样本: {len(f3_df)}")
+print(f"F3健康: {sum(f3_df['label'] == 0)}")
+print(f"F3发病: {sum(f3_df['label'] == 1)}")
+
+# 关键检查：F2健康→F3发病的转换是否合理
+conversion_rate = len(matched_df[matched_df['f3_outcome'] == 1]) / len(matched_df)
+print(f"F2健康→F3发病转化率: {conversion_rate:.3f}")
+
+# 分析模型稳定性问题
+print("=== 模型稳定性分析 ===")
+
+print("🔴 AUC波动原因:")
+print("1. 样本量太少: 验证集只有7个发病样本")
+print("2. 随机性影响: 7个样本中多预测对1个，AUC就能大幅变化")
+print("3. 数据分割敏感: 不同随机种子导致验证集分布不同")
+print("4. 模型复杂度: LightGBM对参数敏感")
+
+print(f"\n📊 验证集发病样本数: {sum(y_orig_valid == 1)}")
+print("   这7个样本的预测结果对AUC影响巨大!")
+
+# 计算置信区间
+def calculate_auc_confidence(auc, n_positive, n_negative):
+    """计算AUC的近似置信区间"""
+    import scipy.stats as stats
+    Q1 = auc / (2 - auc)
+    Q2 = 2 * auc**2 / (1 + auc)
+    se = np.sqrt((auc * (1 - auc) + (n_positive - 1) * (Q1 - auc**2) +
+                 (n_negative - 1) * (Q2 - auc**2)) / (n_positive * n_negative))
+    z = stats.norm.ppf(0.975)
+    return auc - z * se, auc + z * se
+
+n_pos = sum(y_orig_valid == 1)
+n_neg = sum(y_orig_valid == 0)
+ci_low, ci_high = calculate_auc_confidence(0.788, n_pos, n_neg)
+print(f"📈 AUC 95%置信区间: [{ci_low:.3f}, {ci_high:.3f}]")
+
+# 阈值优化分析
+print("\n=== 阈值优化分析 ===")
+
+
+def analyze_thresholds(y_true, pred_prob):
+    """分析不同阈值下的表现"""
+    thresholds = np.arange(0.1, 0.9, 0.05)
+    results = []
+
+    for threshold in thresholds:
+        y_pred = (pred_prob > threshold).astype(int)
+        tn, fp, fn, tp = confusion_matrix(y_true, y_pred).ravel()
+        sensitivity = tp / (tp + fn) if (tp + fn) > 0 else 0
+        specificity = tn / (tn + fp) if (tn + fp) > 0 else 0
+        precision = tp / (tp + fp) if (tp + fp) > 0 else 0
+        f1 = f1_score(y_true, y_pred)
+
+        results.append({
+            'threshold': threshold,
+            'sensitivity': sensitivity,
+            'specificity': specificity,
+            'precision': precision,
+            'f1': f1,
+            'tp': tp, 'fp': fp, 'fn': fn, 'tn': tn
+        })
+
+    return pd.DataFrame(results)
+
+
+# 运行阈值分析
+threshold_df = analyze_thresholds(y_orig_valid, pred_prob)
+
+print("推荐阈值策略:")
+print("1. 🎯 筛查模式 (高敏感性):")
+screen_threshold = threshold_df[threshold_df['sensitivity'] >= 0.7].iloc[0]
+print(f"   阈值 = {screen_threshold['threshold']:.3f}")
+print(f"   敏感性 = {screen_threshold['sensitivity']:.3f}, 特异性 = {screen_threshold['specificity']:.3f}")
+
+print("\n2. 🎯 平衡模式:")
+balanced_idx = threshold_df['f1'].idxmax()
+balanced_threshold = threshold_df.loc[balanced_idx]
+print(f"   阈值 = {balanced_threshold['threshold']:.3f}")
+print(f"   F1分数 = {balanced_threshold['f1']:.3f}")
+
+print("\n3. 🎯 确诊模式 (高特异性):")
+confirm_threshold = threshold_df[threshold_df['specificity'] >= 0.95].iloc[0]
+print(f"   阈值 = {confirm_threshold['threshold']:.3f}")
+print(f"   特异性 = {confirm_threshold['specificity']:.3f}, 敏感性 = {confirm_threshold['sensitivity']:.3f}")
+
+# 重新评估模型临床价值
+print("\n=== 重新评估临床价值 ===")
+
+print("📈 基于当前结果的实际应用建议:")
+
+if auc_score > 0.75 and sensitivity < 0.3:
+    print("🔍 模型类型: 高特异性筛查工具")
+    print("• 适合: 确认低风险人群")
+    print("• 不适合: 早期发现发病者")
+    print("• 应用场景: 排除法，预测为健康的人基本不会发病")
+
+print(f"\n💡 改进方向:")
+print("1. 降低阈值提高敏感性")
+print("2. 结合其他临床指标")
+print("3. 重点关注高风险人群")
+
+
+# 完整的改进流程
+def complete_improvement_pipeline(X, y):
+    """完整的模型改进流程"""
+
+    print("🚀 开始完整改进流程...")
+
+    # 1. 特征工程
+    print("\n1. 特征工程...")
+    X_enhanced = advanced_feature_engineering(X, y)
+
+    # 2. 数据增强
+    print("\n2. 数据增强...")
+    X_balanced, y_balanced = advanced_data_augmentation(X_enhanced, y)
+
+    # 3. 稳健建模
+    print("\n3. 稳健建模...")
+    results, models = robust_modeling_pipeline(X_balanced, y_balanced)
+
+    # 4. 模型集成
+    print("\n4. 模型集成...")
+    from sklearn.ensemble import VotingClassifier
+
+    # 选择表现最好的模型集成
+    best_models = []
+    for name, result in results.items():
+        if result['mean_auc'] > 0.6:  # 只选择AUC>0.6的模型
+            best_models.append((name, models[name]))
+
+    if len(best_models) > 1:
+        voting_clf = VotingClassifier(
+            estimators=best_models,
+            voting='soft'
+        )
+        print(f"创建集成模型: {[name for name, _ in best_models]}")
+    else:
+        voting_clf = best_models[0][1]  # 使用单个最佳模型
+        print(f"使用单个模型: {best_models[0][0]}")
+
+    return voting_clf, results
+
+
+

@@ -1,0 +1,24 @@
+# ==============================
+# 项目依赖包列表
+# ==============================
+
+# --- 基础科学计算 ---
+numpy
+pandas
+scipy
+
+# --- 机器学习 ---
+scikit-learn
+lightgbm
+optuna
+
+# --- 统计建模（用于 logistic + stepwise AIC）---
+statsmodels
+
+# --- 绘图 ---
+matplotlib
+seaborn
+
+# --- Excel 读取 ---
+openpyxl
+

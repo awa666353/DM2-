@@ -1,0 +1,296 @@
+import os
+import re
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+
+import statsmodels.api as sm
+from sklearn.metrics import roc_curve, auc
+
+# =========================
+# Logistic Regression (Stepwise AIC)
+# v1 -> v2  and  v1 -> v3
+# outcome always from target visit DM
+# Train & validate within Phase123 longitudinal pairs
+# =========================
+
+# ---- 0) Load data ----
+file_path = os.path.join("date", "Phase123_DM.xlsx")
+df_all = pd.read_excel(file_path)
+
+# ---- 1) config ----
+proteins = [
+    "p01024", "a0a0b4j1v6", "p04003", "p05546", "p35251", "a6nfn9",
+    "p02760", "p08603", "q14587", "q4vnc0", "a0a0b4j1x5", "q13129",
+    "p04004", "p05166", "p10643", "a6ngw2", "q15848", "q76n89",
+    "q6zrv2", "p05452"
+]
+
+target = "DM"
+covs   = ["BMI", "age", "sex", "DM_med", "DM_father", "DM_mother"]
+id_col = "sampleid"
+visit_col = "visit"
+
+# align features that exist in df_all
+features = list(dict.fromkeys(
+    [c for c in proteins if c in df_all.columns] +
+    [c for c in covs if c in df_all.columns]
+))
+if len(features) == 0:
+    raise ValueError("features 一个都没对上，请检查列名。")
+
+# output dir
+out_dir = os.path.join(
+    os.getcwd(),
+    "LOGIT_Phase123_v1pred_" + pd.Timestamp.now().strftime("%Y%m%d_%H%M%S")
+)
+os.makedirs(out_dir, exist_ok=True)
+
+
+# ---- helper: outcome to 0/1 ----
+def to01(v):
+    v = pd.to_numeric(v, errors="coerce")
+    # if already 0/1 keep
+    if set(v.dropna().unique()).issubset({0, 1}):
+        return v
+    return (v >= 1).astype(float)
+
+
+# ---- helper: safe numeric/categorical preprocessing for glm ----
+def prep_design_matrix(df, cols):
+    """
+    - numeric: median impute
+    - categorical (object/category/bool): treat as category and one-hot
+    """
+    X = df[cols].copy()
+
+    # split num/cat
+    num_cols = [c for c in X.columns if pd.api.types.is_numeric_dtype(X[c])]
+    cat_cols = [c for c in X.columns if c not in num_cols]
+
+    # numeric median impute
+    for c in num_cols:
+        med = np.nanmedian(X[c].to_numpy(dtype=float))
+        X[c] = pd.to_numeric(X[c], errors="coerce").fillna(med)
+
+    # categorical -> string -> fill Missing -> onehot
+    if len(cat_cols) > 0:
+        for c in cat_cols:
+            X[c] = X[c].astype(str)
+            X.loc[X[c].isin(["nan", "None", "NA", ""]), c] = "Missing"
+        X = pd.get_dummies(X, columns=cat_cols, drop_first=False)
+
+    return X
+
+
+# ---- stepwise AIC (both direction) ----
+def stepwise_aic_logit(X, y, verbose=True, max_iter=200):
+    """
+    AIC-based stepwise selection for logistic regression.
+    Similar to MASS::stepAIC(direction="both").
+
+    Start from intercept-only model.
+    Iteratively:
+      - forward step: try adding each remaining variable
+      - backward step: try removing each included variable
+    Accept the single move with biggest AIC decrease.
+    Stop when no move improves AIC.
+    """
+    # candidate features
+    remaining = list(X.columns)
+    selected = []
+
+    def fit_aic(cols):
+        Xc = sm.add_constant(X[cols], has_constant="add")
+        try:
+            model = sm.Logit(y, Xc).fit(disp=0)
+            return model.aic, model
+        except Exception:
+            return np.inf, None
+
+    # intercept-only
+    best_aic, best_model = fit_aic([])
+    if verbose:
+        print(f"Start AIC (intercept-only): {best_aic:.3f}")
+
+    improved = True
+    it = 0
+
+    while improved and it < max_iter:
+        it += 1
+        improved = False
+        moves = []
+
+        # ----- forward candidates -----
+        for c in remaining:
+            aic_c, m_c = fit_aic(selected + [c])
+            moves.append(("add", c, aic_c, m_c))
+
+        # ----- backward candidates -----
+        for c in selected:
+            cols_minus = [x for x in selected if x != c]
+            aic_c, m_c = fit_aic(cols_minus)
+            moves.append(("drop", c, aic_c, m_c))
+
+        # choose best move (lowest AIC)
+        moves = [m for m in moves if np.isfinite(m[2])]
+        if len(moves) == 0:
+            break
+
+        move_best = min(moves, key=lambda x: x[2])
+        action, var, aic_new, model_new = move_best
+
+        if aic_new + 1e-6 < best_aic:  # strict improvement
+            improved = True
+            best_aic = aic_new
+            best_model = model_new
+
+            if action == "add":
+                selected.append(var)
+                remaining.remove(var)
+            else:
+                selected.remove(var)
+                remaining.append(var)
+
+            if verbose:
+                print(f"Iter {it:02d}: {action} {var} -> AIC {best_aic:.3f}")
+
+    return selected, best_model, best_aic
+
+
+# =================================================
+# ---- Logistic model for one pair ---------------
+# =================================================
+def run_logit_pair(train_visit, target_visit):
+    print(f"\n===== Logistic: {train_visit} -> {target_visit} =====")
+
+    tr_df = df_all[df_all[visit_col] == train_visit].copy()
+    te_df = df_all[df_all[visit_col] == target_visit].copy()
+
+    ids_common = np.intersect1d(tr_df[id_col].unique(), te_df[id_col].unique())
+    if len(ids_common) < 20:
+        print("共同 sampleid 太少，跳过")
+        return None
+
+    # predictors from train_visit
+    x_df = tr_df[tr_df[id_col].isin(ids_common)].copy()
+
+    # outcome from target_visit
+    y_df = te_df[te_df[id_col].isin(ids_common)][[id_col, target]].copy()
+    y_df = y_df.rename(columns={target: "DM_target"})
+
+    # merge
+    model_df = x_df.merge(y_df, on=id_col, how="left")
+
+    # y to 0/1
+    model_df["y"] = to01(model_df["DM_target"])
+    model_df = model_df[np.isfinite(model_df["y"])].copy()
+
+    tab_y = model_df["y"].value_counts(dropna=False).sort_index()
+    print("y distribution:\n", tab_y)
+
+    if model_df["y"].nunique() < 2:
+        print("结局单一类别，无法建模，跳过该 pair")
+        return None
+
+    # design matrix (impute + onehot)
+    feat_present = [c for c in features if c in model_df.columns]
+    X_raw = prep_design_matrix(model_df, feat_present)
+    y_vec = model_df["y"].astype(int).values
+
+    # stepwise AIC
+    selected_cols, step_model, best_aic = stepwise_aic_logit(
+        X_raw, y_vec, verbose=True
+    )
+    if step_model is None:
+        print("stepwise 拟合失败，跳过")
+        return None
+
+    # predict prob within paired data
+    X_sel = sm.add_constant(X_raw[selected_cols], has_constant="add")
+    prob = step_model.predict(X_sel)
+
+    # ROC / AUC
+    fpr, tpr, _ = roc_curve(y_vec, prob)
+    auc_val = auc(fpr, tpr)
+
+    # ROC plot in window
+    plt.figure()
+    plt.plot(fpr, tpr, linewidth=2)
+    plt.plot([0, 1], [0, 1], linestyle="--")
+    plt.xlabel("False Positive Rate")
+    plt.ylabel("True Positive Rate")
+    plt.title(
+        f"Logistic ROC — {train_visit} -> {target_visit}\n"
+        f"AUC = {auc_val:.3f} | n={len(y_vec)}"
+    )
+    plt.tight_layout()
+    plt.show()
+
+    # save ROC png
+    png_path = os.path.join(out_dir, f"ROC_Logit_{train_visit}_to_{target_visit}.png")
+    plt.figure()
+    plt.plot(fpr, tpr, linewidth=2)
+    plt.plot([0, 1], [0, 1], linestyle="--")
+    plt.xlabel("False Positive Rate")
+    plt.ylabel("True Positive Rate")
+    plt.title(
+        f"Logistic ROC — {train_visit} -> {target_visit}\nAUC = {auc_val:.3f}"
+    )
+    plt.tight_layout()
+    plt.savefig(png_path, dpi=160)
+    plt.close()
+
+    # coef table (β, SE, p, OR, 95%CI)
+    params = step_model.params
+    ses = step_model.bse
+    pvals = step_model.pvalues
+
+    coef_df = pd.DataFrame({
+        "term": params.index,
+        "estimate": params.values,
+        "std_error": ses.values,
+        "p_value": pvals.values
+    })
+    coef_df["OR"] = np.exp(coef_df["estimate"])
+    coef_df["OR_low"] = np.exp(coef_df["estimate"] - 1.96 * coef_df["std_error"])
+    coef_df["OR_up"]  = np.exp(coef_df["estimate"] + 1.96 * coef_df["std_error"])
+
+    coef_csv = os.path.join(out_dir, f"coef_Logit_{train_visit}_to_{target_visit}.csv")
+    coef_df.to_csv(coef_csv, index=False)
+
+    # prediction prob table
+    pred_df = pd.DataFrame({
+        id_col: model_df[id_col].values,
+        "y_true": y_vec,
+        "prob": prob
+    })
+    pred_csv = os.path.join(out_dir, f"pred_Logit_{train_visit}_to_{target_visit}.csv")
+    pred_df.to_csv(pred_csv, index=False)
+
+    return {
+        "model": "Logistic Regression (stepwise AIC)",
+        "train_visit": train_visit,
+        "target_visit": target_visit,
+        "n": len(y_vec),
+        "auc": auc_val,
+        "selected_features": selected_cols,
+        "best_aic": best_aic
+    }
+
+
+# ---- run v1->v2 and v1->v3 ----
+results = []
+for pair in [("v1", "v2"), ("v1", "v3")]:
+    res = run_logit_pair(*pair)
+    if res is not None:
+        results.append(res)
+
+sum_df = pd.DataFrame(results)
+print("\nSummary:")
+print(sum_df[["train_visit", "target_visit", "n", "auc"]])
+
+sum_csv = os.path.join(out_dir, "AUC_summary_Logit_v1pred.csv")
+sum_df.to_csv(sum_csv, index=False)
+
+print("\nLogistic regression 完成！输出目录：", out_dir)
